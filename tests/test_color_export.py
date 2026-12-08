@@ -500,18 +500,8 @@ def test_the_faction_logo_stays_on_top_copper(tmp_path):
 # ------------------------------------------------- line art stays a picture
 
 
-def test_line_art_is_embedded_as_a_picture(tmp_path):
-    """线稿 leaves the board as a picture, not as traced regions.
-
-    「按理来说图片应该能保留更多细节，应当保留黑白图片」. A traced silhouette
-    is simplified geometry: thin strokes drop, curves become chords, and the
-    editor receives a "填充区域" the user cannot treat like a picture. The
-    pixels are what the import preview showed and approved.
-
-    The placement's ``kind`` is what marks its file as line art; a placement
-    whose ``processed_path`` came from somewhere else (板画's tones) still
-    traces, because those two halves have to be traced together.
-    """
+def test_line_art_is_a_native_vector_image(tmp_path):
+    """Line art stays a native IMAGE in a colour order, without PNG-only manufacturing."""
     from pcbart.color_image import is_color_artwork
 
     source = colour_png(tmp_path)
@@ -523,11 +513,14 @@ def test_line_art_is_embedded_as_a_picture(tmp_path):
         layer="顶层丝印层",
         kind="lineart",
     )
-    assert is_color_artwork(line_art)
+    assert not is_color_artwork(line_art)
 
     report = export_design(card_with(line_art), tmp_path / "card.epro2")
-    assert report["color_pictures"] == 1
-    assert obj_records(Path(str(report["output"])))
+    assert report["color_pictures"] == 0
+    document = EproArchive.read(report["output"]).document
+    # The template also contains IMAGE records; the added line art is native too.
+    assert list(document.iter_type("IMAGE"))
+    assert not obj_records(Path(str(report["output"])))
 
 
 def test_board_art_still_traces(tmp_path):
@@ -561,12 +554,7 @@ def test_board_art_still_traces(tmp_path):
 
 
 def test_the_embedded_line_art_carries_the_processed_pixels(tmp_path):
-    """The embedded bytes come from the framed file, not from the source.
-
-    A window is a fraction of a picture, so it only means something against the
-    file it was measured on. 线稿's output has its own resolution; reading the
-    source instead would crop a different part than the canvas showed.
-    """
+    """Native artwork reads the processed file, never the original colour source."""
     import base64
     import io
 
@@ -590,16 +578,12 @@ def test_the_embedded_line_art_carries_the_processed_pixels(tmp_path):
     )
     report = export_design(card_with(placement), tmp_path / "card.epro2")
     blobs = blob_records(Path(str(report["output"])))
-    assert len(blobs) == 1
-    raw = base64.b64decode(blobs[0].body["content"].split("base64,", 1)[1])
-    with Image.open(io.BytesIO(raw)) as embedded:
-        # The line art was white (paper); the source was red. Reading the
-        # source would come back red, so this fails on the wrong file.
-        assert embedded.convert("RGB").getpixel((10, 10)) != (200, 40, 40)
+    assert not blobs
+    assert report["copper_shapes"] == 0, "纯白处理图没有墨迹，不能描摹红色原图"
 
 
 def test_the_line_art_window_crops_the_processed_file(tmp_path):
-    """The crop is measured on the processed file, and really cuts."""
+    """The native image crop is measured on the processed file."""
     import base64
     import io
 
@@ -608,7 +592,10 @@ def test_the_line_art_window_crops_the_processed_file(tmp_path):
     source = tmp_path / "source.png"
     Image.new("RGB", (400, 400), (10, 200, 10)).save(source)
     processed = tmp_path / "lineart.png"
-    Image.new("L", (400, 400), 255).save(processed)
+    drawing = Image.new("L", (400, 400), 255)
+    from PIL import ImageDraw
+    ImageDraw.Draw(drawing).rectangle((100, 0, 299, 399), fill=0)
+    drawing.save(processed)
 
     placement = ImagePlacement(
         path=str(source),
@@ -620,7 +607,9 @@ def test_the_line_art_window_crops_the_processed_file(tmp_path):
         source_window=(0.25, 0.0, 0.75, 1.0),
     )
     report = export_design(card_with(placement), tmp_path / "card.epro2")
-    blobs = blob_records(Path(str(report["output"])))
-    raw = base64.b64decode(blobs[0].body["content"].split("base64,", 1)[1])
-    with Image.open(io.BytesIO(raw)) as embedded:
-        assert embedded.size == (200, 400), "窗口没有裁切处理后的图"
+    from pcbart.export import build_copper
+    from shapely.geometry import Polygon
+    records, _ = build_copper(card_with(placement), include_text=False)
+    geometry = Polygon(records[0].rings[0], records[0].rings[1:])
+    assert geometry.area == pytest.approx(200.0), "窗口应从处理图取出完整黑块（10×20 mm）"
+    assert not blob_records(Path(str(report["output"])))

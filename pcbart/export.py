@@ -6,15 +6,9 @@ drew, the generator knows how to encode a board, and neither knows about the
 other. This module is the adapter between them -- the piece that was missing
 until now, and the reason the editor could be drawn in but never saved.
 
-**What is exported today is the board outline**, which is what M1's acceptance
-criterion asks for. The artwork placements are deliberately *not* written yet.
-Encoding a reference picture needs an ``IMAGE`` record, and no example of one
-has been measured from a real project; any encoding written from the
-specification alone would be a guess. This project has been burned by exactly
-that: a ``PAD`` written from the specification's example was silently dropped by
-the editor while the file still opened cleanly. Rather than repeat it, artwork
-export belongs with M3, and the returned report says so outright so the UI can
-be honest about it.
+Raster artwork uses native vector IMAGE records, with exact pixel-cell areas.
+The project also carries the board outline, native text, template decorations,
+calibrated curved faction crests and optional embedded colour pictures.
 """
 
 from __future__ import annotations
@@ -43,16 +37,18 @@ class CopperRecord:
     have broken all of them for a field almost none of them care about. The
     group rides alongside as an attribute, so existing unpacking keeps working
     and only the ``.epro2`` writer, which is the one place a ``GROUP`` record
-    is emitted, has to read it.
+    is emitted, has to read it. ``source`` identifies one artwork instance so
+    its regions can share one native IMAGE per layer without merging instances.
     """
 
-    __slots__ = ("layer_id", "rings", "width", "group")
+    __slots__ = ("layer_id", "rings", "width", "group", "source")
 
-    def __init__(self, layer_id: int, rings: list, width: float, group: str = ""):
+    def __init__(self, layer_id: int, rings: list, width: float, group: str = "", source: str = ""):
         self.layer_id = layer_id
         self.rings = rings
         self.width = width
         self.group = group
+        self.source = source
 
     def __iter__(self):
         # Deliberately a fresh iterator over a tuple rather than ``iter((...))``
@@ -138,8 +134,7 @@ def export_design(
     otherwise turn into a file that opens but is wrong, which is the failure
     mode this project keeps running into.
 
-    The returned report is what the caller shows: sizes in millimetres, the
-    vertex count, and an explicit note that artwork is not included yet.
+    The returned report describes dimensions, written artwork and warnings.
     """
     from .generator import describe_outline, generate_outline_board
 
@@ -180,16 +175,8 @@ def export_design(
     if destination.parent and not destination.parent.exists():
         destination.parent.mkdir(parents=True, exist_ok=True)
 
-    # ``pictures=color_print``: this writer goes to the EDA, which can carry an
-    # embedded image. Artwork that still has its pixels -- an unprocessed
-    # import, and the card's own 二维码 / 条形码 / 职业图标 / 阵营 logo -- is
-    # written as a picture instead of being traced into fill regions.
-    #
-    # ⚠️ **``color_print=False`` is the plain-board path, and it must trace.**
-    # The two orders are different products, not two labels for one file: a
-    # picture reaches a board only through the colour-silkscreen export, so a
-    # board whose artwork stayed as pictures and was then ordered as a normal
-    # PCB would come back with those elements missing entirely.
+    # Colour orders embed eligible PNG pictures. Binary line art and painting
+    # tones use exact manufacturing geometry in native IMAGE in either mode.
     copper, copper_report = build_copper(
         board,
         params=copper_params,
@@ -235,6 +222,11 @@ def export_design(
     from .color_image import color_objects
 
     color_pictures = color_objects(board) if color_print else []
+    export_groups = _exportable_groups(board, copper)
+    declared_groups = {group.id for group in export_groups}
+    for record in copper:
+        if getattr(record, "group", "") not in declared_groups and hasattr(record, "group"):
+            record.group = ""
     path = generate_outline_board(
         outer_mm=points,
         outer_path=board.outline_path(),
@@ -251,7 +243,7 @@ def export_design(
         # Only the groups whose members survived to the geometry: a group whose
         # artwork was never traced has nothing in the file to name, and writing
         # it would leave the editor with an element that selects nothing.
-        groups=_exportable_groups(board, copper),
+        groups=export_groups,
     )
 
     summary = describe_outline(points)
@@ -295,12 +287,10 @@ def export_design(
 FILL_WIDTH_RAW = 0.2
 
 
-#: Layer kinds this writer emits as filled geometry. Solder mask is
-#: deliberately absent here: in an ``.epro2`` a mask opening is the *absence*
-#: of mask, so it has no FILL record to write. That is a limit of this format,
-#: not of the design -- the Gerber writer includes the mask layers, because a
-#: Gerber solder-mask file is *defined* as the set of openings.
-WRITABLE_KINDS = ("copper", "silk")
+#: Native mask openings use FILL on layers 5/6. The bundled EasyEDA source
+#: templates contain this encoding; the mask's negative physical meaning does
+#: not prevent representing its opening as positive geometry in the project.
+WRITABLE_KINDS = ("copper", "silk", "mask")
 
 
 #: Placements traced with **VTracer spline curves, converted to arcs**, instead
@@ -369,13 +359,9 @@ def build_copper(
 ) -> tuple[list[tuple[int, list, float]], dict]:
     """Filled geometry for every artwork placement, ready for the writer.
 
-    Copper and silkscreen are both written, because both are places where a
-    filled shape means "material here": copper is metal, silkscreen is ink.
-    Solder mask is not, in an ``.epro2`` -- an opening in it is an absence, not
-    a shape -- so by default those placements are counted and reported but not
-    emitted. ``kinds`` widens that for callers whose format *can* express an
-    opening as a shape; the Gerber writer passes ``("copper", "silk",
-    "mask")`` and gets the same traversal with mask included.
+    Copper and silkscreen fills describe material; solder-mask fills describe
+    openings. Both project and Gerber exports include all three kinds by
+    default. ``kinds`` can restrict this traversal for specialised callers.
 
     Silkscreen matters for a board painting rather than being a nicety. The
     white tone lives there, so writing copper alone would export the dark field
@@ -396,6 +382,11 @@ def build_copper(
 
     Returns ``(records, report)`` where each record is
     ``(layer_id, complex_polygon_mm, width)``.
+
+    Raster placements retain every pixel cell: only threshold and ink polarity
+    from ``params`` apply. Area filtering and tolerance simplification are not
+    repeated after the image-processing preview. Text and calibrated faction
+    curves retain their existing dedicated paths.
     """
     from .artboard import drawn_size_mm
     from .design_layers import layer
@@ -403,6 +394,10 @@ def build_copper(
     from .text_render import render_mask
     from .vectorize import VectorizeParams, vectorize_mask
     params = params or VectorizeParams()
+    if params.style == "trace":
+        raise NotImplementedError("走线风格尚未实现，目前只支持填充风格。")
+    if not params.is_implemented:
+        raise ValueError(f"未知的铜层风格: {params.style}")
     records: list[CopperRecord] = []
     shapes = 0
     vertices = 0
@@ -426,7 +421,8 @@ def build_copper(
             white, black, params, problems
         ):
             records.append(
-                CopperRecord(layer_id, rings, FILL_WIDTH_RAW, group=group_id)
+                CopperRecord(layer_id, rings, FILL_WIDTH_RAW, group=group_id,
+                             source=f"painting:{id(white)}")
             )
             shapes += 1
             vertices += sum(len(ring) for ring in rings)
@@ -497,20 +493,18 @@ def build_copper(
         )
         px_per_mm = used_w / drawn_w_mm
 
-        # The plane is already in the tracer's own convention (0 = ink), so the
-        # parameters only need the per-placement feature sizes.
-        from .badge_content import vectorize_params_for
-
         arcs = getattr(placement, "kind", "") in ARC_TRACED_KINDS
         if arcs:
             # One complex polygon per traced piece, curves intact all the way
             # to the file.
             polygons = arc_rings_for(used, px_per_mm)
         else:
-            polygons = vectorize_mask(
+            from .pixel_geometry import pixel_polygons
+            polygons = pixel_polygons(
                 used,
                 px_per_mm,
-                vectorize_params_for(placement, params),
+                ink_is_dark=params.ink_is_dark,
+                threshold=params.threshold,
             )
 
         if not polygons:
@@ -602,6 +596,9 @@ def build_copper(
                         piece,
                         FILL_WIDTH_RAW,
                         group=group.id if group is not None else "",
+                        # The separately calibrated faction curve path remains
+                        # a native curved FILL; raster artwork uses IMAGE.
+                        source="" if arcs else str(id(placement)),
                     )
                 )
                 shapes += 1
@@ -657,9 +654,9 @@ def build_copper(
         # would be a lie the user cannot see through.
         note = "图画按原图写入（未描边）：这些是彩色图，保留配色交给 EDA 出彩印。"
     else:
-        note = "本次只写入板框，没有可写入的图层内容（图片需在铜层或丝印层上）。"
+        note = "本次只写入板框，没有可写入的图层内容（图片需在铜层、丝印层或阻焊层上）。"
     if skipped:
-        note += f" 阻焊层未写入：{'、'.join(sorted(set(skipped)))}（开窗是挖空，不是图形）。"
+        note += f" 未写入的图层：{'、'.join(sorted(set(skipped)))}。"
     if colour_artwork:
         note += (
             f" 其中 {len(colour_artwork)} 张彩色图按原图写入（保留配色），"
@@ -731,9 +728,16 @@ def _clip_to_region(
     if clipped.is_empty:
         return []
 
-    pieces = (
-        list(clipped.geoms) if clipped.geom_type == "MultiPolygon" else [clipped]
-    )
+    # Boundary-only contact can accompany real area in a GeometryCollection.
+    # Keep its polygons; discarding the whole collection would lose the image.
+    def polygon_parts(geometry):
+        if geometry.geom_type == "Polygon":
+            yield geometry
+        else:
+            for part in getattr(geometry, "geoms", ()):
+                yield from polygon_parts(part)
+
+    pieces = polygon_parts(clipped)
     out: list[list[list[tuple[float, float]]]] = []
     for piece in pieces:
         if piece.geom_type != "Polygon" or piece.is_empty:
@@ -863,8 +867,8 @@ def _exportable_groups(board, records) -> list:
     A group is only meaningful in the written file if at least two of its
     members produced a ``FILL``. Two things make that not automatic: a member
     can be dropped as a picture when 彩色丝印 writes it as an ``OBJ`` instead,
-    and a member on a layer this writer does not emit -- a solder-mask
-    placement, say -- produces no geometry at all. Writing a ``GROUP`` record
+    and a member on a layer this writer does not emit -- the board-outline
+    layer, for example -- produces no artwork geometry. Writing a ``GROUP`` record
     for either case would leave the editor with an element row that selects
     nothing, which is worse than no group.
 
@@ -872,15 +876,17 @@ def _exportable_groups(board, records) -> list:
     against ``board.groups`` again: the ids in the records are the ones that
     reached the file, so this cannot disagree with what was written.
     """
-    counts: dict[str, int] = {}
-    for record in records:
+    members: dict[str, set] = {}
+    for index, record in enumerate(records):
         group_id = str(getattr(record, "group", "") or "")
         if group_id:
-            counts[group_id] = counts.get(group_id, 0) + 1
+            source = getattr(record, "source", "")
+            key = (source, record.layer_id) if source else (index,)
+            members.setdefault(group_id, set()).add(key)
     return [
         group
         for group in getattr(board, "groups", []) or []
-        if counts.get(str(group.id), 0) >= 2
+        if len(members.get(str(group.id), ())) >= 2
     ]
 
 
@@ -913,19 +919,11 @@ def _board_art_groups(board):
 
 
 def _build_board_art_pair(white, black, params, problems):
-    """One painting as ``(layer_id, rings)`` records, tiled exactly.
+    """Publish both approved masks as exact pixel cells sharing their grid.
 
-    Delegates to :func:`pcbart.boardart.board_art_records`, which is the single
-    implementation of the pairing: only the white tone is traced and the black
-    is taken as whatever it does not cover. Tracing both would send each through
-    its own simplification, so they would stop sharing an edge and leave a
-    hairline of bare board wherever they met -- measured at 88 mm² uncovered on
-    a real painting before this was routed through one implementation.
-
-    The two tones arrive here as *files* rather than as masks, so they are read
-    back and the same function the canvas preview used is called again. That is
-    deliberate: the exported board has to be the previewed one, and the surest
-    way to guarantee it is to run the same code.
+    Neither tone is simplified. Complementary masks therefore tile exactly,
+    including one-pixel strokes and holes. Disk ink is 0; BoardArt masks are
+    boolean True for material, so _load_tone explicitly converts that polarity.
     """
     import numpy as np
 
@@ -959,7 +957,7 @@ def _build_board_art_pair(white, black, params, problems):
     return [
         (layer_id, [white.board_ring(ring) for ring in rings])
         for layer_id, rings, _width in board_art_records(
-            art, white.width_mm, side=side, vectorize_params=params
+            art, white.width_mm, side=side, vectorize_params=params, pixel_exact=True
         )
     ]
 
@@ -999,4 +997,4 @@ def _load_tone(placement, problems):
     # black tones would be cropped at different offsets and the exported board
     # would tear along their seam.
     left, top, right, bottom = placement.source_rect(width_px, height_px)
-    return ink[top:bottom, left:right]
+    return ink[top:bottom, left:right] <= 128

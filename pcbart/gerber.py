@@ -407,13 +407,9 @@ def export_gerber(
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
 
-    # Solder mask *is* written here, unlike in the .epro2 export. The reason
-    # the two differ is not inconsistency: a mask opening is the absence of
-    # material, which a FILL record cannot express, while a Gerber solder-mask
-    # layer is *defined* as the set of openings. The same geometry that has no
-    # honest encoding in one format is exactly right in the other.
+    # Both native project fills and Gerber mask layers describe openings.
     records, artwork_report = build_copper(
-        board, params=copper_params, kinds=WRITABLE_KINDS + ("mask",)
+        board, params=copper_params, kinds=WRITABLE_KINDS
     )
 
     # The card's fixed artwork goes in on the same footing as the imported

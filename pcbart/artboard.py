@@ -1516,8 +1516,20 @@ class ArtBoard:
         stale the first time the user did anything.
         """
         if not getattr(element, "element_id", ""):
-            self._element_seq += 1
-            element.element_id = f"e{self._element_seq}"
+            # Draft loading and undo restore saved ids without restoring this
+            # allocation counter. Reserve every live id before minting one so
+            # newly grouped artwork cannot be claimed by an older group.
+            used = {
+                item.element_id
+                for item in (*self.placements, *self.texts)
+                if item.element_id
+            }
+            while True:
+                self._element_seq += 1
+                candidate = f"e{self._element_seq}"
+                if candidate not in used:
+                    element.element_id = candidate
+                    break
         return element.element_id
 
     def element_by_id(self, element_id: str):
@@ -2129,36 +2141,71 @@ class ArtBoard:
         """Scale the artwork down so it fits inside the board.
 
         Returns a new board; the original is untouched, which keeps the caller
-        free to undo by simply not using the result. Every placement is scaled
-        by the same factor, so a drawing that spans several layers keeps its
-        relative geometry instead of each layer ending up a different size.
+        free to undo by simply not using the result. Groups are measured as
+        complete units and scaled about their own centres, including their
+        text. Ungrouped pictures retain their positions and share the same
+        scale; ungrouped text is left alone.
         """
-        if not self.placements:
+        if not self.placements and not self.groups:
             return self
+
+        from .group_transform import apply_transform, selection_bounds, snapshot
 
         board_w, board_h = self.outline.width_mm, self.outline.height_mm
         usable_w = max(0.1, board_w - 2 * margin_mm)
         usable_h = max(0.1, board_h - 2 * margin_mm)
 
+        units = []
+        grouped: set[int] = set()
+        for group in self.groups:
+            members = [item for item in self.group_all_members(group) if id(item) not in grouped]
+            if len(members) < 2:
+                continue
+            bounds = selection_bounds(
+                members, name=self.operator_name, number=self.operator_number
+            )
+            if bounds is None:
+                continue
+            width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+            if width <= 0 or height <= 0:
+                continue
+            units.append((members, bounds))
+            grouped.update(id(item) for item in members)
+
         scales = [
             min(usable_w / item.width_mm, usable_h / item.height_mm)
             for item in self.placements
-            if item.width_mm > 0 and item.height_mm > 0
+            if id(item) not in grouped and item.width_mm > 0 and item.height_mm > 0
         ]
+        scales.extend(
+            min(usable_w / (bounds[2] - bounds[0]), usable_h / (bounds[3] - bounds[1]))
+            for _, bounds in units
+        )
         if not scales:
             return self
         scale = min(scales)
         if scale >= 1.0:
             return self
 
-        # ``replace`` on the board would copy the list by reference, so the
-        # resized placements go into a fresh list.
-        resized = [
-            replace(
-                item,
-                width_mm=item.width_mm * scale,
-                height_mm=item.height_mm * scale,
+        # Clone members before transforming: the preview result must not edit
+        # either the source document or its mutable group membership lists.
+        resized = [replace(item) for item in self.placements]
+        texts = [replace(item) for item in self.texts]
+        clones = {
+            id(original): clone
+            for original, clone in zip((*self.placements, *self.texts), (*resized, *texts))
+        }
+        for item in self.placements:
+            if id(item) not in grouped:
+                clone = clones[id(item)]
+                clone.width_mm *= scale
+                clone.height_mm *= scale
+        for members, bounds in units:
+            centre = ((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+            apply_transform(
+                snapshot(clones[id(item)] for item in members), scale=scale, origin=centre
             )
-            for item in self.placements
-        ]
-        return replace(self, placements=resized)
+        return replace(
+            self, placements=resized, texts=texts,
+            groups=[replace(group, members=list(group.members)) for group in self.groups],
+        )

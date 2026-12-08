@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import sys
 import uuid
+import math
 from dataclasses import replace
 from pathlib import Path
 
@@ -54,8 +55,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
-from pcbart.artboard import ArtBoard, ImagePlacement, drawn_size_mm
+from pcbart.artboard import ArtBoard, ImagePlacement, TextElement, drawn_size_mm
 from pcbart.design_layers import layer
+from pcbart.group_transform import apply_transform, selection_bounds, snapshot
 from pcbart.image_size import UnreadablePicture, picture_size
 from pcbart.undo import UndoStack
 
@@ -189,7 +191,6 @@ ROTATE_STEP_DEG = 90.0
 #: Run keys that tell the history to merge consecutive edits into one step. A
 #: drag emits a motion event per frame and a held arrow key repeats on a timer;
 #: without merging, one Ctrl+Z would walk back a pixel at a time.
-_DRAG_RUN = "drag"
 _NUDGE_RUN = "nudge"
 _FRAME_RUN = "frame"
 """Panning a picture inside its window is one gesture, like a drag."""
@@ -467,6 +468,8 @@ class DesignCanvas(QWidget):
         keep their relative offsets and the drag cannot accumulate rounding
         error the way a per-event nudge would.
         """
+        self._press_group_geometry = None
+        self._clipboard_groups: list[tuple[str, list[str]]] = []
 
         self._pixmaps: dict[str, QPixmap] = {}
         """Decoded pictures, keyed by path.
@@ -505,7 +508,7 @@ class DesignCanvas(QWidget):
         self._space_held = False
         self._pan_anchor = None
 
-        self._clipboard: list[ImagePlacement] = []
+        self._clipboard: list = []
 
         self.framing = None
         """The placement whose *contents* are being framed, or ``None``.
@@ -850,6 +853,14 @@ class DesignCanvas(QWidget):
         target = placement if placement is not None else self.selected
         if target is None:
             return QPolygonF()
+        if placement is None:
+            bounds = self.group_bounds()
+            if bounds is not None:
+                x0, y0, x1, y1 = bounds
+                return QPolygonF([
+                    self.to_screen(x0, y0), self.to_screen(x1, y0),
+                    self.to_screen(x1, y1), self.to_screen(x0, y1),
+                ])
         return QPolygonF([self.to_screen(x, y) for x, y in target.corners()])
 
     def _image_bounds_px(self) -> QRectF | None:
@@ -857,6 +868,8 @@ class DesignCanvas(QWidget):
         target = self.selected
         if target is None:
             return None
+        if self.selected_group() is not None:
+            return self.image_polygon().boundingRect()
         top_left = self.to_screen(*target.corners()[0])
         bottom_right = self.to_screen(*target.corners()[2])
         return QRectF(top_left, bottom_right).normalized()
@@ -909,7 +922,7 @@ class DesignCanvas(QWidget):
         its box, so an edge handle would have nothing honest to drag -- see the
         content panel, where the size is a field.
         """
-        if not isinstance(self.selected, ImagePlacement):
+        if not isinstance(self.selected, ImagePlacement) and self.selected_group() is None:
             return {}
         bounds = self._image_bounds_px()
         if bounds is None:
@@ -937,7 +950,7 @@ class DesignCanvas(QWidget):
 
     # ------------------------------------------------------------- editing
 
-    def linked(self, placement) -> list[ImagePlacement]:
+    def linked(self, placement) -> list:
         """The placements that act as one object with ``placement``.
 
         Two things can make objects act as one, and both are handled here so
@@ -970,16 +983,10 @@ class DesignCanvas(QWidget):
         if group is not None:
             members = self.board.group_all_members(group)
             if len(members) >= 2:
-                # Text lines can be dragged but not resized or rotated the way
-                # a placement is, so callers that resize filter for
-                # ``ImagePlacement`` themselves. Returning everything here is
-                # what makes a group move as one.
-                return [
-                    item
-                    for item in members
-                    if isinstance(item, ImagePlacement)
-                ]
+                return members
 
+        if not isinstance(placement, ImagePlacement):
+            return [placement]
         if placement.tone not in ("white", "black") or not placement.import_id:
             return [placement]
         return [
@@ -991,10 +998,15 @@ class DesignCanvas(QWidget):
 
     def copy_selection(self) -> bool:
         """Put the selection (and a painting's other tone) on the clipboard."""
-        group = self.linked(self.selected)
+        group = self._drag_targets()
         if not group:
             return False
         self._clipboard = [replace(item) for item in group]
+        selected_ids = {item.element_id for item in group if item.element_id}
+        self._clipboard_groups = [
+            (entry.name, list(entry.members)) for entry in self.board.groups
+            if set(entry.members) <= selected_ids
+        ]
         self.clipboard_changed.emit()
         return True
 
@@ -1007,7 +1019,7 @@ class DesignCanvas(QWidget):
         """Add a copy of the clipboard, offset so it is visibly a new object."""
         if not self._clipboard:
             return None
-        return self._insert_clones(self._clipboard)
+        return self._insert_clones(self._clipboard, self._clipboard_groups)
 
     def duplicate_selection(self) -> ImagePlacement | None:
         """Copy the selection in place, without touching the clipboard.
@@ -1016,41 +1028,64 @@ class DesignCanvas(QWidget):
         whatever the user had copied, so duplicating would quietly destroy a
         clipboard they were still using.
         """
-        group = self.linked(self.selected)
+        group = self._drag_targets()
         if not group:
             return None
-        return self._insert_clones(group)
+        selected_ids = {item.element_id for item in group if item.element_id}
+        groups = [
+            (entry.name, list(entry.members)) for entry in self.board.groups
+            if set(entry.members) <= selected_ids
+        ]
+        return self._insert_clones(group, groups)
 
-    def _insert_clones(self, source: list[ImagePlacement]) -> ImagePlacement | None:
+    def _insert_clones(self, source: list, groups=()):
         """Add offset copies of ``source`` and select the first one."""
         if not source:
             return None
 
-        # One fresh import id for the whole group, so a copied painting's two
-        # tones still belong together -- and so the copy is independent of the
-        # original rather than joining its painting on export.
-        new_import_id = uuid.uuid4().hex[:8]
-
-        clones: list[ImagePlacement] = []
+        # Remap each import independently: a copied painting's tones stay
+        # paired without merging unrelated paintings in the same user group.
+        import_ids: dict[str, str] = {}
+        cloned_ids: dict[str, object] = {}
+        clones: list = []
         for item in source:
             clone = replace(item)
             clone.x_mm += DUPLICATE_OFFSET_MM
             clone.y_mm -= DUPLICATE_OFFSET_MM
-            clone.import_id = new_import_id
-            self._ensure_pixmap(clone.path)
-            if clone.processed_path:
-                self._ensure_pixmap(clone.processed_path)
-            self.board.add_placement(clone)
+            clone.element_id = ""
+            if isinstance(clone, ImagePlacement):
+                if clone.import_id:
+                    clone.import_id = import_ids.setdefault(
+                        clone.import_id, uuid.uuid4().hex[:8]
+                    )
+                self._ensure_pixmap(clone.path)
+                if clone.processed_path:
+                    self._ensure_pixmap(clone.processed_path)
+                self.board.add_placement(clone)
+            else:
+                self.board.texts.append(clone)
+            self.board.element_id(clone)
+            if item.element_id:
+                cloned_ids[item.element_id] = clone
             clones.append(clone)
+
+        for name, members in groups:
+            self.board.make_group(
+                [cloned_ids[mid] for mid in members if mid in cloned_ids], name=name
+            )
 
         # Pasting repeatedly cascades rather than stacking every copy on one
         # spot, so the second paste is as visible as the first.
         if source is self._clipboard:
             self._clipboard = [replace(item) for item in clones]
+            new_ids = {item.element_id for item in clones}
+            self._clipboard_groups = [
+                (entry.name, list(entry.members)) for entry in self.board.groups
+                if set(entry.members) <= new_ids
+            ]
 
         first = clones[0]
-        self.selected = first
-        self.selection_changed.emit(first)
+        self.select(first)
         self.document_changed.emit()
         self._record()
         self.update()
@@ -1058,13 +1093,16 @@ class DesignCanvas(QWidget):
 
     def delete_selection(self) -> bool:
         """Remove the selection, and a painting's other tone with it."""
-        group = self.linked(self.selected)
+        group = self._drag_targets()
         if not group:
             return False
         for item in group:
-            self.board.remove_placement(item)
-        self.selected = None
-        self.selection_changed.emit(None)
+            if isinstance(item, ImagePlacement):
+                self.board.placements[:] = [entry for entry in self.board.placements if entry is not item]
+            elif isinstance(item, TextElement):
+                self.board.texts[:] = [entry for entry in self.board.texts if entry is not item]
+        self.board.prune_groups()
+        self.select(None)
         self.document_changed.emit()
         self._record()
         self.update()
@@ -1072,7 +1110,7 @@ class DesignCanvas(QWidget):
 
     def nudge_selection(self, dx_mm: float, dy_mm: float) -> bool:
         """Move the selection by millimetres, as the arrow keys do."""
-        group = self.linked(self.selected)
+        group = self._drag_targets()
         if not group:
             return False
         for item in group:
@@ -1086,9 +1124,18 @@ class DesignCanvas(QWidget):
 
     def rotate_selection(self, degrees: float) -> bool:
         """Turn the selection, keeping a painting's two tones together."""
-        group = self.linked(self.selected)
+        group = self._drag_targets()
         if not group:
             return False
+        bounds = selection_bounds(group, name=self.board.operator_name, number=self.board.operator_number) if len(group) > 1 else None
+        if bounds is not None:
+            cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
+            angle = math.radians(degrees)
+            cos_a, sin_a = math.cos(angle), math.sin(angle)
+            for item in group:
+                dx, dy = item.x_mm - cx, item.y_mm - cy
+                item.x_mm = cx + dx * cos_a - dy * sin_a
+                item.y_mm = cy + dx * sin_a + dy * cos_a
         for item in group:
             item.rotation_deg = (item.rotation_deg + degrees + 180.0) % 360.0 - 180.0
         self.placement_changed.emit()
@@ -1097,9 +1144,20 @@ class DesignCanvas(QWidget):
         return True
 
     def flip_selection(self, *, horizontal: bool) -> bool:
-        group = self.linked(self.selected)
+        group = self._drag_targets()
         if not group:
             return False
+        if any(not isinstance(item, ImagePlacement) for item in group):
+            return False
+        bounds = selection_bounds(group, name=self.board.operator_name, number=self.board.operator_number) if len(group) > 1 else None
+        if bounds is not None:
+            cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
+            for item in group:
+                if horizontal:
+                    item.x_mm = 2 * cx - item.x_mm
+                else:
+                    item.y_mm = 2 * cy - item.y_mm
+                item.rotation_deg = (-item.rotation_deg + 180) % 360 - 180
         for item in group:
             if horizontal:
                 item.flip_horizontal = not item.flip_horizontal
@@ -1111,18 +1169,103 @@ class DesignCanvas(QWidget):
         return True
 
     def centre_selection(self) -> bool:
-        group = self.linked(self.selected)
+        if self.selected_group() is not None:
+            return self.set_group_position(0.0, 0.0)
+        group = self._drag_targets()
         if not group:
             return False
-        for item in group:
-            item.x_mm = 0.0
-            item.y_mm = 0.0
+        if len(group) > 1:
+            bounds = selection_bounds(group, name=self.board.operator_name, number=self.board.operator_number)
+            cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
+            apply_transform(snapshot(group), offset=(-cx, -cy))
+        else:
+            group[0].x_mm = 0.0
+            group[0].y_mm = 0.0
         self.placement_changed.emit()
         self._record()
         self.update()
         return True
 
     # --------------------------------------------------------------- groups
+
+    def selected_group(self):
+        """The one group being edited, including when only a member was clicked."""
+        group = self.board.group_of(self.selected)
+        if group is None or len(self.board.group_all_members(group)) < 2:
+            return None
+        if any(self.board.group_of(item) is not group for item in self.selection_set()):
+            return None
+        return group
+
+    def group_bounds(self):
+        """The selected group's complete extent, including hidden members."""
+        group = self.selected_group()
+        if group is None:
+            return None
+        return selection_bounds(
+            self.board.group_all_members(group),
+            name=self.board.operator_name, number=self.board.operator_number,
+        )
+
+    def _group_transform(self, *, scale=1.0, origin=(0.0, 0.0), offset=(0.0, 0.0), run=None):
+        group = self.selected_group()
+        if group is None:
+            return False
+        apply_transform(
+            snapshot(self.board.group_all_members(group)),
+            scale=scale, origin=origin, offset=offset,
+        )
+        self._record(run)
+        self.placement_changed.emit()
+        self.update()
+        return True
+
+    def set_group_position(self, x_mm: float, y_mm: float) -> bool:
+        bounds = self.group_bounds()
+        if bounds is None:
+            return False
+        cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
+        return self._group_transform(
+            offset=(x_mm - cx, y_mm - cy),
+            run=f"group:{self.selected_group().id}:position",
+        )
+
+    def scale_group(self, factor: float) -> bool:
+        bounds = self.group_bounds()
+        if bounds is None:
+            return False
+        centre = ((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+        return self._group_transform(
+            scale=factor, origin=centre, run=f"group:{self.selected_group().id}:size",
+        )
+
+    def resize_group(self, *, width_mm=None, height_mm=None) -> bool:
+        """Change exactly one dimension while preserving all member proportions."""
+        if (width_mm is None) == (height_mm is None):
+            raise ValueError("Specify exactly one group dimension")
+        bounds = self.group_bounds()
+        if bounds is None:
+            return False
+        current = bounds[2] - bounds[0] if width_mm is not None else bounds[3] - bounds[1]
+        if current <= 0:
+            return False
+        target = width_mm if width_mm is not None else height_mm
+        return self.scale_group(float(target) / current)
+
+    def fit_group_to_board(self, margin_mm: float = 1.0) -> bool:
+        bounds = self.group_bounds()
+        if bounds is None:
+            return False
+        board_w, board_h = self.board.size_mm()
+        width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+        usable_w, usable_h = board_w - 2 * margin_mm, board_h - 2 * margin_mm
+        if min(width, height, usable_w, usable_h) <= 0:
+            return False
+        centre = ((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+        return self._group_transform(
+            scale=min(usable_w / width, usable_h / height), origin=centre,
+            offset=(-centre[0], -centre[1]),
+        )
 
     def can_group(self) -> bool:
         """Whether the current selection is enough to form a group.
@@ -1142,12 +1285,14 @@ class DesignCanvas(QWidget):
         element the user can see and pick, and refusing to group it would mean
         the card's own captions could never belong to a named element.
         """
-        chosen = self.selection_set()
+        chosen = self._drag_targets()
         if len(chosen) < 2:
             return None
         group = self.board.make_group(chosen, name=name)
         if group is None:
             return None
+        self.stop_framing()
+        self.select_group(group)
         self.document_changed.emit()
         self._record()
         self.update()
@@ -1155,11 +1300,12 @@ class DesignCanvas(QWidget):
 
     def ungroup_selection(self) -> bool:
         """Take everything selected out of its group, dissolving empty ones."""
-        chosen = self.selection_set()
+        chosen = self._drag_targets()
         if not chosen:
             return False
         if not self.board.ungroup(chosen):
             return False
+        self.select(self.selected)
         self.document_changed.emit()
         self._record()
         self.update()
@@ -1167,9 +1313,10 @@ class DesignCanvas(QWidget):
 
     def select_group(self, group) -> bool:
         """Select every member of ``group``."""
-        members = self.board.group_members(group)
+        members = self.board.group_all_members(group)
         if not members:
             return False
+        self.stop_framing()
         self.selected = members[0]
         self.extra_selection = list(members[1:])
         self._selection_anchor = members[0]
@@ -1291,7 +1438,29 @@ class DesignCanvas(QWidget):
         lives where the user asks for it -- 右键 → 放入短区/长区 enters this
         session and says so on the canvas.
         """
-        return self.framing is not None and placement is self.framing
+        return self.framing is not None and placement is self.framing and self._allows_framing(placement)
+
+    def _framing_members(self, placement) -> list:
+        """Crop only the same painting's tones, never unrelated group members."""
+        if not isinstance(placement, ImagePlacement):
+            return []
+        if placement.tone in ("white", "black") and placement.import_id:
+            return [item for item in self.board.placements
+                    if item.import_id == placement.import_id and item.tone in ("white", "black")]
+        return [placement]
+
+    def _allows_framing(self, placement) -> bool:
+        if not isinstance(placement, ImagePlacement):
+            return False
+        group = self.board.group_of(placement)
+        if group is None:
+            return True
+        members = self.board.group_all_members(group)
+        paired = self._framing_members(placement)
+        if len(paired) < 2 or {id(item) for item in members} != {id(item) for item in paired}:
+            return False
+        geometry = lambda item: (item.x_mm, item.y_mm, item.width_mm, item.height_mm, item.rotation_deg)
+        return all(geometry(item) == geometry(placement) for item in paired)
 
     def _framing_target(self):
         """The placement whose *crop* the canvas is currently presenting.
@@ -1301,9 +1470,9 @@ class DesignCanvas(QWidget):
         and Ctrl+wheel, so all three agree about which crop is being adjusted.
         """
         if self.framing is not None:
-            return self.framing
+            return self.framing if self._allows_framing(self.framing) else None
         selected = self.selected
-        if selected is not None and getattr(selected, "region", ""):
+        if selected is not None and getattr(selected, "region", "") and self._allows_framing(selected):
             return selected
         return None
 
@@ -1367,7 +1536,7 @@ class DesignCanvas(QWidget):
         re-importing or re-applying a card must not throw away a crop the user
         chose, so resetting has to be asked for.
         """
-        if placement is None or not getattr(placement, "region", ""):
+        if not self._allows_framing(placement) or not getattr(placement, "region", ""):
             return False
         # ⚠️ The opening the picture is *already in*, not the one the card
         # prescribes: 重置取景 means "put this crop back the way it was for the
@@ -1420,7 +1589,7 @@ class DesignCanvas(QWidget):
         mode here left every automatic import in 「取景中」, which is a state
         they then had to find their way out of.
         """
-        if placement is None:
+        if not self._allows_framing(placement):
             return False
         region = self.card_region_for(placement)
         if region is None:
@@ -1485,7 +1654,7 @@ class DesignCanvas(QWidget):
         :meth:`frame_into_card_region`, which does the same geometry without
         taking over the drag gesture.
         """
-        if placement is None or region is None:
+        if not self._allows_framing(placement) or region is None:
             return
         self.framing = placement
         self.framing_region = region
@@ -1507,16 +1676,15 @@ class DesignCanvas(QWidget):
         the template -- so without it a card with three pictures would take
         three Ctrl+Z presses to undo one choice.
         """
-        if placement is None or region is None:
+        if not self._allows_framing(placement) or region is None:
             return
-        self.selected = placement
         # The geometry changes *before* the panels are told, not after: the
         # property pane reads the placement when it hears the signal, so
         # emitting first left it showing the size and position from before the
         # region was applied -- a window that says 76.20 mm while the object on
         # the canvas is 38.86 mm.
         self._fit_window_to_region(placement, region)
-        self.selection_changed.emit(placement)
+        self.select(placement)
         self.placement_changed.emit()
         self._record(run_key)
         self.update()
@@ -1574,9 +1742,11 @@ class DesignCanvas(QWidget):
         happened to constrain its own window. A single enforcement point is only
         real if it is the *only* one.
         """
+        if not self._allows_framing(placement):
+            return
         if window is not None:
             window = self._constrain_window(placement, window)
-        for item in self.linked(placement):
+        for item in self._framing_members(placement):
             item.source_window = window
 
     def _fit_window_to_region(self, placement, region) -> None:
@@ -1597,7 +1767,9 @@ class DesignCanvas(QWidget):
         region without a window is never the user's intent: they asked for a
         crop, and silently printing something else is worse than refusing.
         """
-        for item in self.linked(placement):
+        if not self._allows_framing(placement):
+            return
+        for item in self._framing_members(placement):
             item.x_mm = region.centre_x_mm
             item.y_mm = region.centre_y_mm
             item.width_mm = region.width_mm
@@ -1739,12 +1911,11 @@ class DesignCanvas(QWidget):
         # each list rather than assuming.
         selected = self.selected
         if selected is not None and not (
-            selected in self.board.placements
-            or selected in self.board.texts
-            or selected in self.board.cutouts
+            any(selected is item for item in (*self.board.placements, *self.board.texts, *self.board.cutouts))
         ):
-            self.selected = None
-            self.selection_changed.emit(None)
+            self.select(None)
+        live = {id(item) for item in (*self.board.placements, *self.board.texts)}
+        self.extra_selection = [item for item in self.extra_selection if id(item) in live]
 
         # Both sets of listeners have to hear about this: the object set and
         # the object's numbers can each have changed, and it depends entirely
@@ -1766,11 +1937,9 @@ class DesignCanvas(QWidget):
         no way to tell that it is not.
         """
         x_mm, y_mm = self.to_mm(event.pos())
-        hit = self.board.placement_at(x_mm, y_mm)
-        if hit is not None and hit is not self.selected:
-            self.selected = hit
-            self.selection_changed.emit(hit)
-            self.update()
+        hit = self.board.text_line(x_mm, y_mm) or self.board.placement_at(x_mm, y_mm)
+        if hit is not None and all(hit is not item for item in self._drag_targets()):
+            self.select(hit)
 
         menu = QMenu(self)
         if hit is not None:
@@ -1792,12 +1961,23 @@ class DesignCanvas(QWidget):
             action.triggered.connect(slot)
 
         menu.addSeparator()
+        group = menu.addAction("组合所选")
+        group.setEnabled(self.can_group())
+        group.triggered.connect(lambda: self.group_selection())
+        ungroup = menu.addAction("取消组合")
+        ungroup.setEnabled(any(self.board.group_of(item) for item in self.selection_set()))
+        ungroup.triggered.connect(self.ungroup_selection)
+
+        menu.addSeparator()
         rotate = menu.addAction("旋转 90°")
         rotate.triggered.connect(lambda: self.rotate_selection(ROTATE_STEP_DEG))
         flip_h = menu.addAction("水平翻转")
         flip_h.triggered.connect(lambda: self.flip_selection(horizontal=True))
         flip_v = menu.addAction("垂直翻转")
         flip_v.triggered.connect(lambda: self.flip_selection(horizontal=False))
+        can_flip = all(isinstance(item, ImagePlacement) for item in self._drag_targets())
+        flip_h.setEnabled(can_flip)
+        flip_v.setEnabled(can_flip)
 
         # On a badge card, filling a region is the operation this object is
         # most likely to need, so it is offered right here rather than hidden
@@ -1805,7 +1985,7 @@ class DesignCanvas(QWidget):
         # on any other board the entries would promise something that has no
         # region to fill.
         regions = self._region_choices()
-        if regions:
+        if regions and self._allows_framing(self.selected):
             menu.addSeparator()
             for region in regions:
                 entry = menu.addAction(f"放入{region.label}")
@@ -1887,14 +2067,24 @@ class DesignCanvas(QWidget):
             return
 
         # A handle takes priority: it sits on the edge, inside the image.
-        handle = self._handle_at(position)
+        handle = "" if event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier) else self._handle_at(position)
         if handle and self.selected is not None:
             target = self.selected
             self._mode = "resize"
             self._handle = handle
             self._press_pos = position
-            self._press_size = (target.width_mm, target.height_mm)
-            self._press_centre = (target.x_mm, target.y_mm)
+            bounds = self.group_bounds()
+            if bounds is not None:
+                self._press_size = (bounds[2] - bounds[0], bounds[3] - bounds[1])
+                self._press_centre = ((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+                self._press_group_geometry = snapshot(
+                    self.board.group_all_members(self.selected_group())
+                )
+            else:
+                self._press_size = (target.width_mm, target.height_mm)
+                self._press_centre = (target.x_mm, target.y_mm)
+                self._press_group_geometry = None
+            self._pending_move = True
             event.accept()
             return
 
@@ -1906,7 +2096,8 @@ class DesignCanvas(QWidget):
         # on top of the picture, so the topmost thing under the pointer is the
         # text -- taking the artwork first would make the words unpickable
         # wherever they cross a picture, which is most of the card.
-        text_hit = self.board.text_line(x_mm, y_mm)
+        picked = self._pick_at(x_mm, y_mm, additive=additive)
+        text_hit = picked if isinstance(picked, TextElement) else None
         if text_hit is not None:
             if additive:
                 self.toggle_selection(text_hit)
@@ -1916,14 +2107,15 @@ class DesignCanvas(QWidget):
                 self.extend_selection_to(text_hit)
                 event.accept()
                 return
-            self.select(text_hit)
+            if text_hit is not self.selected:
+                self.select(text_hit)
             self._arm_drag(
                 position, x_mm, y_mm, (text_hit.x_mm, text_hit.y_mm)
             )
             event.accept()
             return
 
-        hit = self.board.placement_at(x_mm, y_mm)
+        hit = picked if isinstance(picked, ImagePlacement) else None
         if hit is not None:
             if additive:
                 # Ctrl-click builds up a set, so the click must not also arm a
@@ -1957,8 +2149,22 @@ class DesignCanvas(QWidget):
             event.accept()
             return
 
-        if self.selected is not None:
+        if self.selected is not None and not (additive or extending):
             self.select(None)
+
+    def _pick_at(self, x_mm: float, y_mm: float, *, additive=False):
+        """Ctrl reaches covered objects before toggling an existing selection."""
+        candidates = [
+            item for item in (*reversed(self.board.texts), *reversed(self.board.placements))
+            if self.board.layers.selectable(item.layer_key)
+            and item.contains_point(x_mm, y_mm)
+        ]
+        if additive:
+            selected = {id(item) for item in self.selection_set()}
+            for item in candidates:
+                if id(item) not in selected:
+                    return item
+        return candidates[0] if candidates else None
 
     def _drag_targets(self) -> list:
         """Everything a drag currently moves.
@@ -1971,15 +2177,13 @@ class DesignCanvas(QWidget):
         other is the failure the group exists to prevent, and a drag is the
         easiest way to cause it.
         """
-        targets = self.selection_set()
-        if self.selected is None:
-            return targets
-        group = self.board.group_of(self.selected)
-        if group is None:
-            return targets
-        for item in self.board.group_all_members(group):
-            if item not in targets:
-                targets.append(item)
+        targets = []
+        seen = set()
+        for chosen in self.selection_set():
+            for item in self.linked(chosen):
+                if id(item) not in seen:
+                    seen.add(id(item))
+                    targets.append(item)
         return targets
 
     def _arm_drag(self, position, x_mm: float, y_mm: float, centre) -> None:
@@ -2054,6 +2258,9 @@ class DesignCanvas(QWidget):
         panel have nothing to work with otherwise.
         """
         if item is None:
+            return
+        if self.selected is None:
+            self.select(item)
             return
         if item is self.selected:
             remaining = [entry for entry in self.extra_selection if entry is not item]
@@ -2169,7 +2376,7 @@ class DesignCanvas(QWidget):
             # One history step for the whole drag, recorded on release rather
             # than per motion event: a drag emits dozens of those, and each
             # would otherwise become its own undo step.
-            self._record(_DRAG_RUN)
+            self._record()
             self.placement_changed.emit()
             # Text and cutouts live outside ``placements``, and the undo
             # snapshot covers them, so a drag needs the document signal too or
@@ -2179,6 +2386,7 @@ class DesignCanvas(QWidget):
                 self.document_changed.emit()
         self._mode = ""
         self._handle = ""
+        self._press_group_geometry = None
         self._press_window = None
         self._pending_move = False
         self._update_cursor(event.position())
@@ -2266,9 +2474,7 @@ class DesignCanvas(QWidget):
             return
 
         if event.key() == Qt.Key_Escape and self.selected is not None:
-            self.selected = None
-            self.selection_changed.emit(None)
-            self.update()
+            self.select(None)
             event.accept()
             return
 
@@ -2338,6 +2544,7 @@ class DesignCanvas(QWidget):
         image = self.selected
         if image is None:
             return
+        self._pending_move = False
 
         x_mm, y_mm = self.to_mm(position)
         width, height = self._press_size
@@ -2368,7 +2575,7 @@ class DesignCanvas(QWidget):
             new_centre_x = centre_x
             new_width = width
 
-        if image.keep_aspect and width > 0 and height > 0:
+        if (self._press_group_geometry is not None or image.keep_aspect) and width > 0 and height > 0:
             ratio = height / width
             if self._handle in ("left", "right"):
                 new_height = new_width * ratio
@@ -2379,10 +2586,17 @@ class DesignCanvas(QWidget):
                 new_width = new_height / ratio if ratio else new_width
                 new_centre_x = centre_x
 
-        image.width_mm = new_width
-        image.height_mm = new_height
-        image.x_mm = new_centre_x
-        image.y_mm = new_centre_y
+        if self._press_group_geometry is not None:
+            apply_transform(
+                self._press_group_geometry, scale=new_width / width,
+                origin=(centre_x, centre_y),
+                offset=(new_centre_x - centre_x, new_centre_y - centre_y),
+            )
+        else:
+            image.width_mm = new_width
+            image.height_mm = new_height
+            image.x_mm = new_centre_x
+            image.y_mm = new_centre_y
         self.update()
 
     # --------------------------------------------------------------- paint
@@ -2812,7 +3026,9 @@ class DesignCanvas(QWidget):
         if framing is None:
             return
         visible = self.board.visible_placements()
-        for item in self.linked(framing):
+        if not self._allows_framing(framing):
+            return
+        for item in self._framing_members(framing):
             if not any(item is placement for placement in visible):
                 continue
             state = self._draw_state(item)
@@ -3297,7 +3513,7 @@ class DesignCanvas(QWidget):
         painter.drawPath(path)
         painter.restore()
 
-        if item is self.selected:
+        if item is self.selected and self.selected_group() is None:
             self._paint_text_selection(painter, item)
 
     def _paint_text_selection(self, painter: QPainter, item) -> None:
@@ -3464,6 +3680,14 @@ class DesignCanvas(QWidget):
 
     def _paint_selection_frame(self, painter: QPainter) -> None:
         """The selection outline and its four edge handles."""
+        if self.selected_group() is None:
+            painter.save()
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(SELECTION_EDGE, 1.0, Qt.DashLine))
+            for item in self._drag_targets():
+                if item is not self.selected:
+                    painter.drawPolygon(self.image_polygon(item))
+            painter.restore()
         polygon = self.image_polygon()
         if not polygon.count():
             return

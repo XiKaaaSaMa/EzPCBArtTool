@@ -3653,8 +3653,6 @@ class PreprocessPanel(FloatingPanel):
             kept[key] = placement
 
         selected = next(iter(kept.values()), None)
-        canvas.selected = selected
-        canvas.selection_changed.emit(selected)
         # Keep the layer panel's "current" in step, so the two places a layer
         # can be chosen from do not disagree.
         if keys:
@@ -3667,6 +3665,7 @@ class PreprocessPanel(FloatingPanel):
         # rows in the layer list and two things to move, and keeping them
         # registered was entirely on the user.
         self._group_painting(board)
+        canvas.select(selected)
 
         # A picture that has already been processed must keep showing the line
         # art on its layer rather than falling back to the colour original.
@@ -5654,6 +5653,7 @@ class BoardSetupPanel(FloatingPanel):
         canvas = getattr(parent, "design_canvas", None)
         if canvas is not None:
             canvas.placement_changed.connect(self._on_canvas_changed)
+            canvas.document_changed.connect(self._on_canvas_changed)
 
     def _on_canvas_changed(self) -> None:
         """Adopt numbers the canvas changed, without echoing them back."""
@@ -5749,6 +5749,14 @@ class BoardSetupPanel(FloatingPanel):
         irregular = self._is_irregular()
         combining = irregular and not self._is_trace_base()
         single = spec.shape in OutlineShape.SQUARE_ONLY
+        grouped = image is not None and self._board.group_of(image) is not None
+        for control in (
+            self.image_width_spin, self.image_height_spin, self.image_aspect_check,
+        ):
+            control.setEnabled(not grouped)
+            control.setToolTip("取消组合后可单独修改" if grouped else "")
+        for control in (self.width_spin, self.height_spin, self.board_aspect_check):
+            control.setEnabled(not (grouped and self._is_trace_base()))
 
         self.irregular_group.setVisible(irregular)
         # The two sliders describe the base and how the artwork sits in it, so
@@ -5779,7 +5787,7 @@ class BoardSetupPanel(FloatingPanel):
             self.image_note.setText("")
         elif combining:
             travel = self._image_travel_mm(image)
-            self.image_x_slider.setEnabled(travel > 0.05)
+            self.image_x_slider.setEnabled(travel > 0.05 and not grouped)
             if travel > 0.05:
                 self.image_note.setText(f"左右可移动范围 ±{travel:.1f} mm")
             else:
@@ -5812,6 +5820,13 @@ class BoardSetupPanel(FloatingPanel):
         spec = self._board.outline
         base = self._current_base()
         image = self._board.image
+        if (
+            self.sender() is self.image_x_slider
+            and image is not None
+            and self._board.group_of(image) is not None
+        ):
+            self._sync_controls()
+            return
 
         became_combining = base != IrregularBase.TRACE and spec.irregular_base == (
             IrregularBase.TRACE
@@ -5968,6 +5983,13 @@ class BoardSetupPanel(FloatingPanel):
     def _on_board_size_changed(self) -> None:
         if self._updating:
             return
+        if (
+            self._is_trace_base()
+            and self._board.image is not None
+            and self._board.group_of(self._board.image) is not None
+        ):
+            self._sync_controls()
+            return
         spec = self._board.outline
         if spec.shape in OutlineShape.SQUARE_ONLY:
             spec.diameter_mm = self.diameter_spin.value()
@@ -6104,6 +6126,9 @@ class BoardSetupPanel(FloatingPanel):
             return
         image = self._board.image
         if image is None:
+            return
+        if self._board.group_of(image) is not None:
+            self._sync_controls()
             return
         width = self.image_width_spin.value()
         height = self.image_height_spin.value()
@@ -7099,6 +7124,9 @@ def show_board_setup(main_window: QWidget) -> BoardSetupPanel | None:
                 selected = canvas.selected
                 if selected is not None:
                     inspector.set_placement(selected)
+            group_inspector = getattr(main_window, "group_inspector", None)
+            if group_inspector is not None and group_inspector.isVisible():
+                group_inspector.refresh()
             preprocess = live_panel("_preprocess_panel")
             if preprocess is not None:
                 try:
@@ -7147,6 +7175,7 @@ def open_template_content(window) -> "TemplateContentPanel | None":
     def on_changed() -> None:
         canvas.update()
         canvas.record_external_change()
+        canvas.selection_changed.emit(canvas.selected)
 
     # A second call must not stack a second connection, or one edit would be
     # recorded twice and one Ctrl+Z would only undo half of it. Qt has no
@@ -7227,6 +7256,9 @@ class TemplateContentPanel(FloatingPanel):
         layout.addStretch(1)
 
         self.refresh()
+        if self.canvas is not None:
+            self.canvas.document_changed.connect(self._refresh_text_geometry)
+            self.canvas.placement_changed.connect(self._refresh_text_geometry)
 
     def _on_apply_template(self) -> None:
         """Put the 通行证 template on this board, then show what it brought.
@@ -7769,6 +7801,12 @@ class TemplateContentPanel(FloatingPanel):
             if item is None:
                 self.text_edit.clear()
                 return
+            grouped = self._board.group_of(item) is not None
+            for widget in (
+                self.text_size, self.text_x, self.text_y, self.text_rotation,
+            ):
+                widget.setEnabled(not grouped)
+                widget.setToolTip("取消组合后可单独修改" if grouped else "")
             self.text_edit.setText(item.text)
             self.text_size.setValue(item.size_mm)
             self.text_x.setValue(item.x_mm)
@@ -7785,6 +7823,11 @@ class TemplateContentPanel(FloatingPanel):
             return self._board.texts[index]
         return None
 
+    def _refresh_text_geometry(self) -> None:
+        """Follow whole-group transforms and membership changes in the canvas."""
+        if not self._updating:
+            self._on_text_row(self.text_list.currentRow())
+
     def _on_text_changed(self, text: str) -> None:
         if self._updating:
             return
@@ -7800,6 +7843,15 @@ class TemplateContentPanel(FloatingPanel):
             return
         item = self._text_at(self.text_list.currentRow())
         if item is None:
+            return
+        if self._board.group_of(item) is not None:
+            # A layer change must not copy rounded or stale geometry back from
+            # fields disabled by the group. Recheck membership here because a
+            # group may have been created while the content panel stayed open.
+            if self.sender() is self.text_layer:
+                item.layer = self.text_layer.currentText()
+                self.changed.emit()
+            self._refresh_text_geometry()
             return
         item.size_mm = self.text_size.value()
         item.x_mm = self.text_x.value()
@@ -8049,13 +8101,129 @@ def show_template_content(main_window: QWidget, board: ArtBoard) -> TemplateCont
     return _template_content_panel
 
 
+class LayerEye(QCheckBox):
+    """A visibility checkbox painted as an eye, with native toggle semantics."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(24, 24)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def hitButton(self, point):
+        return self.rect().contains(point)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(TEXT if self.isChecked() else MUTED), 1))
+        painter.setBrush(Qt.NoBrush)
+        path = QPainterPath()
+        path.moveTo(4, 12)
+        path.cubicTo(8, 5, 16, 5, 20, 12)
+        path.cubicTo(16, 19, 8, 19, 4, 12)
+        painter.drawPath(path)
+        painter.drawEllipse(QPointF(12, 12), 3, 3)
+        if not self.isChecked():
+            painter.drawLine(5, 19, 19, 5)
+        if self.hasFocus():
+            painter.drawRect(1, 1, 22, 22)
+
+
+class LayerCurrent(QRadioButton):
+    """The layer colour strip also marks the active layer with a pencil."""
+
+    def __init__(self, colour):
+        super().__init__()
+        self.colour = colour
+        self.setAutoExclusive(False)
+        self.setFixedSize(30, 24)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def hitButton(self, point):
+        return self.rect().contains(point)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(self.colour))
+        if self.isChecked():
+            painter.setPen(QPen(QColor('white'), 3))
+            painter.drawLine(11, 16, 19, 8)
+            painter.setPen(QPen(QColor('#333333'), 1))
+            painter.drawLine(8, 19, 11, 16)
+        if self.hasFocus():
+            painter.setPen(QColor(TEXT))
+            painter.drawRect(1, 1, 28, 22)
+
+
+def compact_property_panel(panel):
+    """Use flat, collapsible grey section bars in the editor inspector."""
+    layout = panel.layout()
+    panel.setObjectName('EditorProperties')
+    panel.setAttribute(Qt.WA_StyledBackground, True)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    panel.section_buttons = []
+    header = layout.itemAt(0).widget()
+    header.setFixedHeight(30)
+    for button in header.findChildren(QPushButton):
+        button.hide()
+    panel.selection_count = QLabel('选中数量  0')
+    header.layout().addWidget(panel.selection_count)
+    header.layout().setContentsMargins(8, 0, 8, 0)
+    index = 0
+    while index < layout.count():
+        widget = layout.itemAt(index).widget()
+        if isinstance(widget, QGroupBox):
+            title = widget.title()
+            widget.setTitle('')
+            widget.setObjectName('InspectorFields')
+            themed(widget, lambda: f'QGroupBox {{ border: none; border-radius: 0; margin: 0; padding: 0; background: {PANEL_BG if current_scheme().dark else "#ffffff"}; }}')
+            widget.layout().setContentsMargins(18, 6, 8, 8)
+            button = QToolButton()
+            button.setObjectName('InspectorSection')
+            button.setText(title)
+            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            button.setArrowType(Qt.DownArrow)
+            button.setCheckable(True)
+            button.setChecked(True)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setFixedHeight(24)
+            def toggle(checked, body=widget, header=button):
+                body.setVisible(checked)
+                header.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
+            button.toggled.connect(toggle)
+            layout.insertWidget(index, button)
+            panel.section_buttons.append(button)
+            for label in widget.findChildren(QLabel):
+                parent_layout = label.parentWidget().layout()
+                if isinstance(parent_layout, QHBoxLayout) and parent_layout.itemAt(0).widget() is label:
+                    label.setFixedWidth(96)
+            index += 1
+        index += 1
+    # Compact labels and controls retain their original bindings and undo keys.
+    for spinbox in panel.findChildren(QDoubleSpinBox):
+        spinbox.setMinimumWidth(0)
+        spinbox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        spinbox.setMaximumHeight(24)
+    for box in panel.findChildren(QComboBox):
+        box.setMinimumWidth(0)
+        box.setMaximumHeight(24)
+        box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+    themed(panel, lambda: f'''
+        QWidget#EditorProperties {{ background: {PANEL_BG if current_scheme().dark else '#ffffff'}; }}
+        QToolButton#InspectorSection {{ border: none; border-radius: 0; text-align: left;
+            padding-left: 4px; color: {TEXT}; background: {'#333333' if current_scheme().dark else '#eeeeee'}; }}
+        QDoubleSpinBox, QComboBox {{ border: 1px solid {BORDER}; border-radius: 0;
+            padding: 1px 3px; min-height: 20px; background: {PANEL_BG if current_scheme().dark else '#ffffff'}; color: {TEXT}; }}
+        QPushButton {{ border-radius: 0; }}
+    ''')
+
+
 class LayerPanel(QWidget):
     """The layer list: what is shown, and which layer edits go to.
 
-    A docked pane rather than a floating panel. It is on screen whenever no
-    object is selected, and being permanent is the point: which layer the next
-    import lands on is a question the user has constantly, and answering it
-    from a panel that has to be opened first makes it a chore.
+    The layer tab remains accessible while objects are selected. Switching
+    tabs changes the inspector page without changing the canvas selection.
 
     Follows the editor's arrangement -- a stack with the current layer marked,
     a visibility control per row -- but only lists the seven layers this tool
@@ -8078,33 +8246,90 @@ class LayerPanel(QWidget):
         self._rows: dict[str, QWidget] = {}
         self._radios: dict[str, QRadioButton] = {}
         self._checks: dict[str, QCheckBox] = {}
+        self._filter = 'all'
+        self._groups = {}
+        self._group_rows = {}
+        self._group_eyes = {}
+        self.setObjectName('EditorLayerPanel')
+        self.setAttribute(Qt.WA_StyledBackground, True)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
-
-        title = QLabel("图层")
-        themed(title, lambda: f"color: {TEXT}; font-weight: 600; font-size: 13px;")
-        layout.addWidget(title)
-
-        header = QWidget()
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(2, 0, 2, 0)
-        header_layout.setSpacing(6)
-        for text, stretch in (("当前", 0), ("", 0), ("层名", 1), ("显示", 0)):
-            label = QLabel(text)
-            muted(label)
-            header_layout.addWidget(label, stretch)
-        layout.addWidget(header)
-
-        for item in LAYERS:
-            self._add_layer_row(layout, item)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        filters = QWidget()
+        filter_layout = QHBoxLayout(filters)
+        filter_layout.setContentsMargins(4, 2, 4, 2)
+        filter_layout.setSpacing(0)
+        self.filter_buttons = {}
+        for key, name in (('all', '全部'), ('copper', '铜箔层'), ('other', '非铜层')):
+            button = QToolButton()
+            button.setText(name)
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setChecked(key == 'all')
+            button.clicked.connect(lambda _=False, value=key: self._set_filter(value))
+            filter_layout.addWidget(button)
+            self.filter_buttons[key] = button
+        filter_layout.addStretch(1)
+        layout.addWidget(filters)
+        all_row = QWidget()
+        all_layout = QHBoxLayout(all_row)
+        all_layout.setContentsMargins(20, 0, 4, 0)
+        all_layout.setSpacing(0)
+        self.all_eye = LayerEye()
+        self.all_eye.setToolTip('显示 / 隐藏全部图层')
+        self.all_eye.clicked.connect(lambda visible: self._set_many_visible(LAYER_KEYS, visible))
+        all_layout.addWidget(self.all_eye)
+        all_layout.addWidget(QLabel('全部'), 1)
+        layout.addWidget(all_row)
+        for side, title in (('top', '顶面'), ('bottom', '底面'), ('none', '其他')):
+            header = QToolButton()
+            header.setToolTip(f'展开 / 折叠{title}')
+            header.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            header.setArrowType(Qt.DownArrow)
+            header.setCheckable(True)
+            header.setChecked(True)
+            header.setFixedSize(20, 24)
+            group_row = QWidget()
+            group_layout = QHBoxLayout(group_row)
+            group_layout.setContentsMargins(0, 0, 4, 0)
+            group_layout.setSpacing(0)
+            group_layout.addWidget(header)
+            eye = LayerEye()
+            eye.setToolTip(f'显示 / 隐藏{title}图层')
+            keys = tuple(item.key for item in LAYERS if item.side == side)
+            eye.clicked.connect(lambda visible, group_keys=keys: self._set_many_visible(group_keys, visible))
+            self._group_eyes[side] = eye
+            group_layout.addWidget(eye)
+            title_button = QPushButton(title)
+            title_button.clicked.connect(header.click)
+            group_layout.addWidget(title_button, 1)
+            body = QWidget()
+            body_layout = QVBoxLayout(body)
+            body_layout.setContentsMargins(0, 0, 0, 0)
+            body_layout.setSpacing(0)
+            for item in LAYERS:
+                if item.side == side:
+                    self._add_layer_row(body_layout, item)
+            header.toggled.connect(lambda checked, b=body, h=header: (
+                b.setVisible(checked), h.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)))
+            self._groups[side] = (header, body)
+            self._group_rows[side] = group_row
+            layout.addWidget(group_row)
+            layout.addWidget(body)
 
         self.status_label = QLabel()
-        self.status_label.setWordWrap(True)
-        info_surface(self.status_label)
-        layout.addWidget(self.status_label)
+        self.status_label.hide()
         layout.addStretch(1)
+        themed(self, lambda: f'''
+            QWidget#EditorLayerPanel {{ background: {PANEL_BG if current_scheme().dark else '#ffffff'}; }}
+            QToolButton {{ border: none; border-radius: 0; background: transparent;
+                padding: 0 5px; color: {TEXT}; text-align: left; font-size: 12px; }}
+            QToolButton:checked {{ color: {ACCENT}; }}
+            QPushButton {{ border: none; border-radius: 0; background: transparent;
+                text-align: left; padding: 0; color: {TEXT}; font-size: 12px; }}
+            QWidget[layerCurrent="true"] {{ background: {'#4c3929' if current_scheme().dark else '#faead7'}; }}
+        ''')
 
         self.refresh()
 
@@ -8113,10 +8338,11 @@ class LayerPanel(QWidget):
     def _add_layer_row(self, layout: QVBoxLayout, item) -> None:
         row = QWidget()
         row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(2, 1, 2, 1)
-        row_layout.setSpacing(6)
+        row.setFixedHeight(24)
+        row_layout.setContentsMargins(0, 0, 6, 0)
+        row_layout.setSpacing(0)
 
-        radio = QRadioButton()
+        radio = LayerCurrent(item.color)
         radio.setToolTip(f"把「{item.name}」设为当前层")
         radio.clicked.connect(lambda _=False, key=item.key: self._set_current(key))
         row_layout.addWidget(radio)
@@ -8124,20 +8350,18 @@ class LayerPanel(QWidget):
 
         swatch = LayerSwatch(item.color)
         self._swatches[item.key] = swatch
-        row_layout.addWidget(swatch)
+        swatch.hide()
 
-        name = QLabel(item.short)
-        name.setToolTip(item.name)
-        row_layout.addWidget(name, 1)
-
-        visible = QCheckBox()
+        visible = LayerEye()
         visible.setChecked(self._board.layers.is_visible(item.key))
         visible.setToolTip(f"显示 / 隐藏{item.name}")
-        visible.stateChanged.connect(
-            lambda _state, key=item.key: self._set_visible(key)
-        )
+        visible.stateChanged.connect(lambda _state, key=item.key: self._set_visible(key))
         row_layout.addWidget(visible)
         self._checks[item.key] = visible
+        name = QPushButton(f"{item.easyeda_id} {item.name}")
+        name.clicked.connect(lambda _=False, key=item.key: self._set_current(key))
+        name.setToolTip(item.name)
+        row_layout.addWidget(name, 1)
 
         self._rows[item.key] = row
         layout.addWidget(row)
@@ -8148,12 +8372,40 @@ class LayerPanel(QWidget):
         self._updating = False
         self.refresh()
 
+    def _set_filter(self, value):
+        self._filter = value
+        for item in LAYERS:
+            visible = value == 'all' or (item.kind == 'copper') == (value == 'copper')
+            self._rows[item.key].setVisible(visible)
+        for side, (header, body) in self._groups.items():
+            self._group_rows[side].setVisible(any(not self._rows[item.key].isHidden() for item in LAYERS if item.side == side))
+
+    def _set_many_visible(self, keys, visible):
+        if self._updating:
+            return
+        for key in keys:
+            self._board.layers.set_visible(key, visible)
+        if not self._board.layers.is_visible(self._board.layers.current):
+            for candidate in LAYER_KEYS:
+                if self._board.layers.is_visible(candidate):
+                    self._board.layers.set_current(candidate)
+                    break
+        self.refresh()
+        self.changed.emit()
+
     def refresh(self) -> None:
         """Re-read the stack, without echoing changes back to it."""
         self._updating = True
         try:
+            self.all_eye.setChecked(all(self._board.layers.is_visible(key) for key in LAYER_KEYS))
+            for side, eye in self._group_eyes.items():
+                eye.setChecked(all(self._board.layers.is_visible(item.key) for item in LAYERS if item.side == side))
             for key, radio in self._radios.items():
                 radio.setChecked(self._board.layers.current == key)
+                row_widget = self._rows[key]
+                row_widget.setProperty('layerCurrent', self._board.layers.current == key)
+                row_widget.style().unpolish(row_widget)
+                row_widget.style().polish(row_widget)
                 self._checks[key].setChecked(self._board.layers.is_visible(key))
                 self._swatches[key].set_dimmed(
                     not self._board.layers.is_visible(key)
@@ -8228,10 +8480,8 @@ class LayerSwatch(QWidget):
 def show_layers(main_window: QWidget, *, focus: bool = True) -> LayerPanel | None:
     """Reveal the layer pane.
 
-    The layer list is no longer a floating panel -- it is docked to the right
-    and shows itself whenever nothing is selected -- so this exists for the
-    toolbar and menu entry, which have to do *something*. It clears the
-    selection, which is what brings the layer list back, and focuses the pane.
+    Keep the canvas selection while exposing layer controls, so users can
+    inspect or switch layers while building a cross-layer selection.
     """
     pane = getattr(main_window, "layer_panel", None)
     if pane is None:
@@ -8240,11 +8490,15 @@ def show_layers(main_window: QWidget, *, focus: bool = True) -> LayerPanel | Non
         )
         return None
 
-    canvas = getattr(main_window, "design_canvas", None)
-    if canvas is not None and canvas.selected is not None:
-        canvas.selected = None
-        canvas.selection_changed.emit(None)
-        canvas.update()
+    for name in ("inspector_area", "group_inspector_area"):
+        area = getattr(main_window, name, None)
+        if area is not None:
+            area.hide()
+    area = getattr(main_window, "layer_area", None)
+    if area is not None:
+        area.show()
+    if hasattr(main_window, 'set_sidebar_page'):
+        main_window.set_sidebar_page('layers')
     pane.refresh()
     pane.setVisible(True)
     if focus:
@@ -8608,12 +8862,145 @@ def show_group_manager(main_window: QWidget):
 
 
 
-class ImagePropertyPanel(QWidget):
-    """Step 2: properties of the selected image.
+class GroupPropertyPanel(QWidget):
+    """Edit the selected group's bounds through the canvas's shared operations."""
 
-    Replaces the statistics list while an image is selected, mirroring how
-    PCB editors swap the inspector for the selected object's properties.
-    """
+    closed = Signal()
+
+    def __init__(self, canvas, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._canvas = canvas
+        self._updating = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+
+        header = QWidget()
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("组合属性")
+        themed(title, lambda: f"color: {TEXT}; font-weight: 600; font-size: 13px;")
+        header_layout.addWidget(title)
+        header_layout.addStretch(1)
+        close = QPushButton("×")
+        close.setFixedSize(24, 24)
+        close.setToolTip("取消选择")
+        close.clicked.connect(self.closed.emit)
+        header_layout.addWidget(close)
+        layout.addWidget(header)
+
+        self.name_label = QLabel("未选择")
+        self.name_label.setWordWrap(True)
+        layout.addWidget(self.name_label)
+        self.members_label = QLabel()
+        self.members_label.setWordWrap(True)
+        muted(self.members_label)
+        layout.addWidget(self.members_label)
+        self.layers_label = QLabel()
+        self.layers_label.setWordWrap(True)
+        muted(self.layers_label)
+        layout.addWidget(self.layers_label)
+
+        position = section("位置", compact=True)
+        position_layout = QVBoxLayout(position)
+        position_layout.setContentsMargins(0, 0, 0, 0)
+        position_layout.setSpacing(3)
+        self.x_spin = spin(0.0, -100000.0, 100000.0, 0.5, " mm", decimals=3)
+        self.y_spin = spin(0.0, -100000.0, 100000.0, 0.5, " mm", decimals=3)
+        self.x_spin.valueChanged.connect(self._on_position)
+        self.y_spin.valueChanged.connect(self._on_position)
+        position_layout.addWidget(row("中心 X", self.x_spin))
+        position_layout.addWidget(row("中心 Y", self.y_spin))
+        self.centre_button = QPushButton("居中")
+        self.centre_button.setFixedHeight(24)
+        self.centre_button.clicked.connect(self._on_centre)
+        position_layout.addWidget(self.centre_button)
+        layout.addWidget(position)
+
+        size = section("尺寸", compact=True)
+        size_layout = QVBoxLayout(size)
+        size_layout.setContentsMargins(0, 0, 0, 0)
+        size_layout.setSpacing(3)
+        self.width_spin = spin(1.0, 0.001, 100000.0, 0.5, " mm", decimals=3)
+        self.height_spin = spin(1.0, 0.001, 100000.0, 0.5, " mm", decimals=3)
+        self.width_spin.valueChanged.connect(self._on_size)
+        self.height_spin.valueChanged.connect(self._on_size)
+        size_layout.addWidget(row("宽度", self.width_spin))
+        size_layout.addWidget(row("高度", self.height_spin))
+        self.aspect_check = QCheckBox("锁定长宽比")
+        self.aspect_check.setChecked(True)
+        self.aspect_check.setEnabled(False)
+        size_layout.addWidget(self.aspect_check)
+        layout.addWidget(size)
+
+        self.ungroup_button = QPushButton("取消组合")
+        self.ungroup_button.clicked.connect(self._on_ungroup)
+        layout.addWidget(self.ungroup_button)
+        layout.addStretch(1)
+        compact_property_panel(self)
+
+    def refresh(self) -> None:
+        """Read the live selection after edits, undo, or document switches."""
+        canvas = self._canvas
+        group = canvas.selected_group()
+        bounds = canvas.group_bounds() if group is not None else None
+        self._updating = True
+        try:
+            for control in (
+                self.x_spin, self.y_spin, self.width_spin, self.height_spin,
+                self.centre_button, self.ungroup_button,
+            ):
+                control.setEnabled(bounds is not None)
+            if group is None or bounds is None:
+                self.name_label.setText("未选择")
+                self.members_label.setText("")
+                self.layers_label.setText("")
+                return
+            members = canvas.board.group_all_members(group)
+            layers = list(dict.fromkeys(item.layer for item in members))
+            self.name_label.setText(canvas.board.group_label(group))
+            self.members_label.setText(f"{len(members)} 个元素 · {len(layers)} 个图层")
+            self.layers_label.setText("、".join(layers))
+            left, bottom, right, top = bounds
+            self.x_spin.setValue((left + right) / 2.0)
+            self.y_spin.setValue((bottom + top) / 2.0)
+            self.width_spin.setValue(right - left)
+            self.height_spin.setValue(top - bottom)
+        finally:
+            self._updating = False
+
+    def _on_position(self) -> None:
+        if self._updating:
+            return
+        bounds = self._canvas.group_bounds()
+        if bounds is None:
+            return
+        left, bottom, right, top = bounds
+        x, y = (left + right) / 2.0, (bottom + top) / 2.0
+        if self.sender() is self.x_spin:
+            x = self.x_spin.value()
+        else:
+            y = self.y_spin.value()
+        self._canvas.set_group_position(x, y)
+
+    def _on_size(self) -> None:
+        if self._updating:
+            return
+        if self.sender() is self.width_spin:
+            self._canvas.resize_group(width_mm=self.width_spin.value())
+        else:
+            self._canvas.resize_group(height_mm=self.height_spin.value())
+
+    def _on_centre(self) -> None:
+        self._canvas.centre_selection()
+
+    def _on_ungroup(self) -> None:
+        self._canvas.ungroup_selection()
+
+
+class ImagePropertyPanel(QWidget):
+    """Compact, collapsible properties of the selected image."""
 
     changed = Signal()
     closed = Signal()
@@ -8732,6 +9119,7 @@ class ImagePropertyPanel(QWidget):
         layout.addWidget(fit_button)
 
         layout.addStretch(1)
+        compact_property_panel(self)
 
     # ------------------------------------------------------------- binding
 
@@ -9714,8 +10102,7 @@ def _show_project(window, project: Project, *, message: str = "") -> None:
     """
     canvas = window.design_canvas
     canvas.board = project.board
-    canvas.selected = None
-    canvas.selection_changed.emit(None)
+    canvas.select(None)
     # The board's history comes with the board. Sharing one stack across tabs
     # would let Ctrl+Z in this tab undo an edit made in another one.
     canvas.set_history(project.history)
@@ -9725,6 +10112,7 @@ def _show_project(window, project: Project, *, message: str = "") -> None:
     window.layer_panel.set_board(project.board)
     window.image_inspector.set_layer_stack(project.board.layers)
     window.image_inspector.clear_placement()
+    window.group_inspector.refresh()
 
     # The board-setup panel holds the old board, so it is closed rather than
     # left editing a document that is no longer active.
@@ -10696,6 +11084,11 @@ def _wire_edit_actions(
         has_selection = canvas.selected is not None
         for label in EDIT_NEEDS_SELECTION:
             actions[label].setEnabled(has_selection)
+        can_flip = has_selection and all(
+            isinstance(item, ImagePlacement) for item in canvas._drag_targets()
+        )
+        actions["水平翻转"].setEnabled(can_flip)
+        actions["垂直翻转"].setEnabled(can_flip)
         actions["粘贴"].setEnabled(canvas.clipboard_size > 0)
         # 组合 needs *two* objects, so it cannot ride on EDIT_NEEDS_SELECTION --
         # a single object satisfies that set and would leave the entry looking
@@ -10891,6 +11284,8 @@ def build_window() -> QMainWindow:
     inspector = ImagePropertyPanel()
     inspector.set_layer_stack(canvas.board.layers)
     window.image_inspector = inspector
+    group_inspector = GroupPropertyPanel(canvas)
+    window.group_inspector = group_inspector
 
     def on_selection(placement) -> None:
         # The scroll areas are toggled, not the panes inside them: hiding a
@@ -10901,14 +11296,29 @@ def build_window() -> QMainWindow:
         # and feeding one to the inspector crashed on the first attribute it
         # read. They are edited in 模板内容 instead, which is also where their
         # own panel lives, so the dock falls back to the layer list.
-        if placement is None or not isinstance(placement, ImagePlacement):
+        if canvas.selected_group() is not None:
             inspector_area.setVisible(False)
+            inspector.clear_placement()
+            layer_area.setVisible(False)
+            group_inspector.refresh()
+            group_inspector_area.setVisible(True)
+        elif placement is None or not isinstance(placement, ImagePlacement):
+            inspector_area.setVisible(False)
+            group_inspector_area.setVisible(False)
+            group_inspector.refresh()
             layer_pane.refresh()
             layer_area.setVisible(True)
         else:
             layer_area.setVisible(False)
+            group_inspector_area.setVisible(False)
+            group_inspector.refresh()
             inspector.set_placement(placement)
             inspector_area.setVisible(True)
+        count = len(canvas._drag_targets())
+        inspector.selection_count.setText(f"选中数量  {count}")
+        group_inspector.selection_count.setText(f"选中数量  {count}")
+        window.set_sidebar_page('properties' if isinstance(placement, ImagePlacement)
+                                or canvas.selected_group() is not None else 'layers')
 
     def on_inspector_changed() -> None:
         canvas.update()
@@ -10918,11 +11328,12 @@ def build_window() -> QMainWindow:
         canvas.record_external_change(inspector.edit_run_key())
 
     def on_inspector_closed() -> None:
-        canvas.selected = None
-        canvas.selection_changed.emit(None)
-        canvas.update()
+        canvas.select(None)
 
     def on_fit_requested() -> None:
+        if canvas.selected_group() is not None:
+            canvas.fit_group_to_board(margin_mm=1.0)
+            return
         board = canvas.board
         selected = inspector._placement
         fitted = board.fit_image_to_board(margin_mm=1.0)
@@ -10948,9 +11359,7 @@ def build_window() -> QMainWindow:
 
         The board panel refreshes itself: it listens to the canvas directly.
         """
-        selected = canvas.selected
-        if inspector.isVisible() and selected is not None:
-            inspector.set_placement(selected)
+        on_selection(canvas.selected)
 
     def on_layers_changed() -> None:
         canvas.update()
@@ -10960,16 +11369,19 @@ def build_window() -> QMainWindow:
             canvas.selected is not None
             and not canvas.board.layers.selectable(canvas.selected.layer_key)
         ):
-            canvas.selected = None
-            canvas.selection_changed.emit(None)
+            canvas.select(None)
+        elif group_inspector.isVisible():
+            group_inspector.refresh()
         elif inspector.isVisible():
             inspector.refresh_layers()
 
     inspector.changed.connect(on_inspector_changed)
     inspector.closed.connect(on_inspector_closed)
     inspector.fit_requested.connect(on_fit_requested)
+    group_inspector.closed.connect(on_inspector_closed)
     canvas.selection_changed.connect(on_selection)
     canvas.placement_changed.connect(on_placement_changed)
+    canvas.document_changed.connect(lambda: on_selection(canvas.selected))
     layer_pane.changed.connect(on_layers_changed)
 
     # Each pane scrolls inside the dock. The property pane is around 500 px of
@@ -10986,18 +11398,67 @@ def build_window() -> QMainWindow:
 
     layer_area = scrollable(layer_pane)
     inspector_area = scrollable(inspector)
+    group_inspector_area = scrollable(group_inspector)
     window.layer_area = layer_area
     window.inspector_area = inspector_area
+    window.group_inspector_area = group_inspector_area
 
     right_side = QWidget()
-    right_layout = QVBoxLayout(right_side)
+    right_side.setObjectName('EditorSidebar')
+    right_side.setMinimumWidth(252)
+    right_side.setMaximumWidth(330)
+    right_layout = QHBoxLayout(right_side)
     right_layout.setContentsMargins(0, 0, 0, 0)
     right_layout.setSpacing(0)
-    right_layout.addWidget(layer_area, 1)
-    right_layout.addWidget(inspector_area, 1)
-    # Both live in the same slot; exactly one is visible at a time, and the
-    # layer list is the one that shows when nothing is selected.
-    inspector_area.setVisible(False)
+    content = QWidget()
+    content_layout = QVBoxLayout(content)
+    content_layout.setContentsMargins(0, 0, 0, 0)
+    content_layout.setSpacing(0)
+    for area in (layer_area, inspector_area, group_inspector_area):
+        content_layout.addWidget(area, 1)
+    empty_properties = QLabel('未选择对象')
+    empty_properties.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+    empty_properties.setContentsMargins(12, 12, 0, 0)
+    content_layout.addWidget(empty_properties, 1)
+    rail = QWidget()
+    rail.setObjectName('SidebarRail')
+    rail.setFixedWidth(26)
+    rail_layout = QVBoxLayout(rail)
+    rail_layout.setContentsMargins(0, 0, 0, 0)
+    rail_layout.setSpacing(0)
+    window.sidebar_buttons = {}
+    for key, label in (('layers', '图\n层'), ('properties', '属\n性')):
+        button = QToolButton()
+        button.setText(label)
+        button.setToolTip(label.replace('\n', ''))
+        button.setCheckable(True)
+        button.setAutoExclusive(True)
+        button.setFixedSize(26, 72)
+        button.clicked.connect(lambda _=False, page=key: window.set_sidebar_page(page))
+        rail_layout.addWidget(button)
+        window.sidebar_buttons[key] = button
+    rail_layout.addStretch(1)
+    right_layout.addWidget(content, 1)
+    right_layout.addWidget(rail)
+    window.editor_sidebar = right_side
+    def set_sidebar_page(page):
+        window.sidebar_page = page
+        is_group = canvas.selected_group() is not None
+        is_image = isinstance(canvas.selected, ImagePlacement)
+        layer_area.setVisible(page == 'layers')
+        inspector_area.setVisible(page == 'properties' and is_image and not is_group)
+        group_inspector_area.setVisible(page == 'properties' and is_group)
+        empty_properties.setVisible(page == 'properties' and not (is_image or is_group))
+        window.sidebar_buttons[page].setChecked(True)
+    window.set_sidebar_page = set_sidebar_page
+    themed(right_side, lambda: f'''
+        QWidget#EditorSidebar {{ background: {PANEL_BG if current_scheme().dark else '#ffffff'}; border-left: 1px solid {BORDER}; }}
+        QWidget#SidebarRail {{ background: {PANEL_ALT if current_scheme().dark else '#eeeeee'}; border-left: 1px solid {BORDER}; }}
+        QWidget#SidebarRail QToolButton {{ border: none; border-bottom: 1px solid {BORDER};
+            border-radius: 0; padding: 0; color: {TEXT}; background: transparent; }}
+        QWidget#SidebarRail QToolButton:checked {{ color: {ACCENT}; background: {PANEL_BG if current_scheme().dark else '#ffffff'}; }}
+    ''')
+    set_sidebar_page('layers')
 
     # The left column is the draft pane. It is not a parameter column: every
     # number in it is computed from the document, and it holds the one action

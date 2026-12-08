@@ -287,29 +287,34 @@ def test_silkscreen_artwork_is_written_not_skipped(tmp_path):
 
     assert report["copper_shapes"] >= 1
     document = EproArchive.read(report["output"]).document
-    fills = list(document.iter_type("FILL"))
-    assert fills, "丝印图案应当写成 FILL"
+    fills = list(document.iter_type("IMAGE"))
+    assert fills, "丝印图案应当写成 IMAGE"
     assert all(r.body.get("layerId") == 3 for r in fills)
 
 
-def test_solder_mask_is_reported_as_not_writable(tmp_path):
-    """A mask opening is the absence of mask, so it is not a shape."""
+def test_solder_mask_is_written_as_native_opening(tmp_path):
+    """The original EasyEDA templates encode mask openings as FILL."""
+    import numpy as np
+    from pcbart.image_prep import imwrite_unicode
+    source = tmp_path / "mask.png"
+    imwrite_unicode(str(source), np.zeros((60, 60), dtype=np.uint8))
     board = ArtBoard(
         outline=BoardOutlineSpec(width_mm=50, height_mm=30),
         image=ImagePlacement(
-            path="art.png", width_mm=20, height_mm=20, layer="顶层阻焊层"
+            path=str(source), width_mm=20, height_mm=20, layer="顶层阻焊层"
         ),
         outline_ready=True,
     )
 
     report = export_design(board, tmp_path / "board.epro2")
 
-    assert report["copper_shapes"] == 0
-    assert "阻焊" in report["note"]
+    assert report["copper_shapes"] > 0
+    fills = list(EproArchive.read(report["output"]).document.iter_type("IMAGE"))
+    assert fills and all(record.body["layerId"] == 5 for record in fills)
 
 
 def test_copper_is_written_for_a_placement_on_a_copper_layer(tmp_path):
-    """End to end: a line art on copper becomes FILL records in the file."""
+    """End to end: a line art on copper becomes IMAGE records in the file."""
     import numpy as np
 
     from pcbart.image_prep import imwrite_unicode
@@ -341,8 +346,8 @@ def test_copper_is_written_for_a_placement_on_a_copper_layer(tmp_path):
     assert report["copper_shapes"] >= 1
 
     document = EproArchive.read(report["output"]).document
-    fills = [r for r in document.iter_type("FILL")]
-    assert fills, "文件里应当有 FILL 记录"
+    fills = [r for r in document.iter_type("IMAGE")]
+    assert fills, "文件里应当有 IMAGE 记录"
     assert all(r.body.get("layerId") == 1 for r in fills)
     # The hole must survive as a second ring of the same shape.
     assert any(len(r.body.get("path") or []) > 1 for r in fills)
@@ -418,18 +423,9 @@ def test_the_two_tones_tile_without_gaps(tmp_path):
     document = EproArchive.read(report["output"]).document
 
     by_layer: dict[int, list] = {}
-    for record in document.iter_type("FILL"):
-        rings = []
-        raw = record.body["path"]
-        groups = raw if raw and isinstance(raw[0], list) else [raw]
-        for group in groups:
-            nums = [v for v in group if isinstance(v, (int, float))]
-            pairs = [(nums[i], nums[i + 1]) for i in range(0, len(nums), 2)]
-            rings.append([(x * 0.0254, y * 0.0254) for x, y in pairs])
-        polygon = Polygon(rings[0], rings[1:])
-        if not polygon.is_valid:
-            polygon = polygon.buffer(0)
-        by_layer.setdefault(record.body["layerId"], []).append(polygon)
+    from native_image_helpers import native_geometry
+    for record in document.iter_type("IMAGE"):
+        by_layer.setdefault(record.body["layerId"], []).append(native_geometry(record.body))
 
     silk = unary_union(by_layer[3])
     copper = unary_union(by_layer[1])

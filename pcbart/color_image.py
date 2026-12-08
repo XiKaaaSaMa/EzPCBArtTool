@@ -69,50 +69,22 @@ _OBJECT_LAYERS = ("top_silk", "bottom_silk")
 
 
 def is_color_artwork(placement) -> bool:
-    """Whether ``placement`` should be placed as a **picture**, not as geometry.
+    """Whether an unprocessed silkscreen picture should retain its PNG pixels.
 
-    True for a picture the user imported and left unprocessed, for **线稿**, and
-    for the card's generated elements that live on a silkscreen layer (二维码 /
-    条形码 / 职业图标). Those are transparent-background pictures -- black ink
-    for the codes and the icon -- and tracing them turned each into a pile of
-    filled regions, which is both a different object in the editor ("填充区域"
-    rather than a picture) and a lossier rendering.
-
-    ⚠️ **Line art is a picture, and that is the user's decision.** 「按理来说图片
-    应该能保留更多细节，应当保留黑白图片」. A traced silhouette is simplified
-    geometry: thin strokes are dropped, curves become chords, and every shape
-    arrives in the editor as a filled region the user cannot adjust the way they
-    can a picture. The pixels keep the drawing the user approved on the import
-    preview. So a placement carrying 线稿's own output is embedded, not traced.
-    See :data:`_TRACED_KINDS` for what still is.
-
-    ⚠️ **The 阵营 logo is deliberately NOT in this set.** It is white line art
-    that belongs on **顶层铜**, and an embedded object cannot stay there: see
-    :data:`_OBJECT_LAYERS`. Asking for copper is silently answered with
-    silkscreen, which is the one layer the user said must not be used. The logo
-    therefore keeps the traced path, which is the only way to put it on copper.
-
-    What **also keeps** the traced path:
-
-    * a **板画** placement, whose two tones *are* geometry by construction --
-      the whole style is "white ink here, copper there", and the two halves have
-      to be traced together so their edges meet (see :mod:`pcbart.boardart`);
-    * a picture the editor cannot read: a document from another machine names
-      files that are not here, and tracing still writes the artwork's shape.
-      Reporting "no picture" instead would silently drop the content.
+    Binary line art and board-painting tones use exact pixel-cell geometry in
+    native IMAGE records, including in colour orders. Faction crests retain
+    their separately calibrated curve geometry on copper.
     """
     if not placement.path:
+        return False
+    if getattr(placement, "kind", "") == "lineart":
         return False
     if getattr(placement, "tone", "") in ("white", "black"):
         return False
     if placement.layer_key not in _OBJECT_LAYERS:
         return False
     if placement.processed_path:
-        # 线稿 publishes a finished black-and-white picture; 板画's tones were
-        # already excluded above. Anything else carrying a processed file is a
-        # two-tone result and stays geometry.
-        if placement.kind != "lineart":
-            return False
+        return False
     return _readable(placement.processed_path or placement.path)
 
 

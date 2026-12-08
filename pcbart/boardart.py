@@ -372,6 +372,8 @@ def board_art_records(
     width_mm: float,
     side: str = "top",
     vectorize_params=None,
+    *,
+    pixel_exact: bool = False,
 ) -> list[tuple[int, list, float]]:
     """``(layer_id, complex_polygon_mm, fill_width)`` triples for the writer.
 
@@ -382,6 +384,11 @@ def board_art_records(
 
     ``width_mm`` is the placement width, so the geometry lands at the size the
     user asked for rather than at some default.
+
+    ``pixel_exact=True`` is used by the editor's export: both approved masks
+    become exact pixel-cell areas, without deleting or simplifying details.
+    The legacy curve/simplification path below remains available to callers
+    that explicitly request those approximations.
 
     Only the white is traced. The black is then taken as **whatever the white
     does not cover**, by geometric difference rather than by tracing the other
@@ -410,6 +417,13 @@ def board_art_records(
 
     height_px, width_px = art.white.shape[:2]
     px_per_mm = width_px / float(width_mm)
+    if pixel_exact:
+        from .pixel_geometry import pixel_polygons
+        return [(layer(key).easyeda_id, rings, FILL_WIDTH_RAW)
+                for tone in ("white", "black")
+                for key in keys[tone]
+                for rings in pixel_polygons(getattr(art, tone), px_per_mm,
+                                            ink_is_dark=False)]
     half_w = width_px / px_per_mm / 2.0
     half_h = height_px / px_per_mm / 2.0
 

@@ -342,6 +342,36 @@ def group_record(group, document: EproDocument, index: int | None = None) -> Rec
     )
 
 
+def image_record(layer_id: int, polygons: list, document: EproDocument,
+                 group_id: str = "") -> Record:
+    """One native vector image for all the regions belonging to a placement.
+
+    Geometry has already been placed/clipped in board coordinates. The frame
+    exactly matches its ink bbox, making the EDA's bbox normalization an identity.
+    Its model reflects X when bottom-side XOR mirror is true (GE/Go in pcb.js),
+    so bottom images carry mirror=True to preserve the exported board geometry.
+    """
+    from .geometry import complex_polygon_to_path, normalize_complex_polygon
+    from .units import EPRU_UNIT_MM
+
+    path = []
+    for rings in polygons:
+        path.extend(complex_polygon_to_path(normalize_complex_polygon(rings[0], rings[1:])))
+    points = [p for rings in polygons for ring in rings for p in ring]
+    # Pixel polygons are linear, so their exact extents occur at the vertices.
+    x0 = min(p[0] for p in points); x1 = max(p[0] for p in points)
+    y0 = min(p[1] for p in points); y1 = max(p[1] for p in points)
+    # Keep full float precision; the usual writer rounds coordinates on save.
+    raw = [[value / EPRU_UNIT_MM if isinstance(value, (float, int)) else value
+            for value in ring] for ring in path]
+    body = {"partitionId": "", "groupId": group_id, "layerId": layer_id,
+            "startX": x0 / EPRU_UNIT_MM, "startY": y1 / EPRU_UNIT_MM,
+            "width": (x1-x0) / EPRU_UNIT_MM, "height": (y1-y0) / EPRU_UNIT_MM,
+            "angle": 0, "mirror": layer_id in (2, 4, 6, 8, 10, 55, 59),
+            "path": raw, "locked": False, "zIndex": -1}
+    return Record(header={"type": "IMAGE", "ticket": document.next_ticket(), "id": new_id()}, body=body)
+
+
 def outline_record_from_path(
     path_mm: Sequence,
     document: EproDocument,
@@ -468,10 +498,9 @@ def generate_outline_board(
 ) -> Path:
     """Write a board from an outer contour, its openings, wording and artwork.
 
-    ``fills`` carries the artwork: ``(layer_id, complex_polygon_mm, width)``
-    triples, each written as one ``FILL``. Any layer takes them -- copper for a
-    metal field, silkscreen for white ink -- so the parameter is named for the
-    primitive rather than for one of its users.
+    ``fills`` carries ``(layer_id, complex_polygon_mm, width)`` triples.
+    Records sharing a nonempty ``source`` attribute become one IMAGE per layer;
+    other records retain their native FILL encoding (including curved crests).
 
     They arrive already wound the way the editor needs -- outer clockwise, holes
     counter-clockwise -- because that decision belongs to whatever built the
@@ -584,6 +613,7 @@ def generate_outline_board(
             doc_type="PCB",
         )
 
+    image_parts = {}
     for record in fills:
         # ⚠️ Not unpacked in the loop header. A ``CopperRecord`` unpacks to
         # exactly ``(layer_id, rings, width)`` for every existing caller, but
@@ -592,6 +622,10 @@ def generate_outline_board(
         # throw the group away before it could be written.
         layer_id, rings_mm, width_value = record
         group_id = str(getattr(record, "group", "") or "")
+        source = getattr(record, "source", "")
+        if source:
+            image_parts.setdefault((source, layer_id, group_id), []).append(rings_mm)
+            continue
         document.append_to_section(
             fill_record(
                 layer_id,
@@ -602,6 +636,10 @@ def generate_outline_board(
             ),
             doc_type="PCB",
         )
+
+    for (_source, layer_id, group_id), polygons in image_parts.items():
+        document.append_to_section(image_record(layer_id, polygons, document, group_id),
+                                   doc_type="PCB")
 
     multi_id = _layer_id("MULTI")
     for ring in cutouts:

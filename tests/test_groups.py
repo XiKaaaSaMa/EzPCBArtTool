@@ -265,7 +265,7 @@ def test_the_export_writes_a_group_record_and_names_its_members():
         if f'"groupId":"{group_id}"' in line
     ]
     assert len(members) >= 2, "两个色调的 FILL 都要带 groupId"
-    assert all('"type":"FILL"' in line for line in members), (
+    assert all('"type":"IMAGE"' in line for line in members), (
         "带 groupId 的应当是几何记录"
     )
 
