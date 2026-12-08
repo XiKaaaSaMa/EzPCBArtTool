@@ -1,10 +1,11 @@
 # 工作进度快照
 
-**上次进度（2026-12-08 · 1.0.7 内测构建与验收）**
+**上次进度（2026-12-08 · 1.0.7 内测已发布）**
 
 - 纳入 11 月 12–13 日的软件改动：图文组合整体编辑、重叠跨层多选、右侧栏、阻焊开窗与线稿/板画保真导出。黑白金样本与模型训练不进入本版。
 - `run.bat test`：1991 passed / 0 failed / 3 skipped / 62 warnings，264.12 秒；Python 3.12.10 / pytest 9.1.1 / PySide6 6.11.2。
 - 安装包全新安装、实际界面、1.0.6 覆盖升级、卸载、草稿保留、1950 个内置素材逐文件一致性及工程/Gerber 回读通过。未在嘉立创 EDA 实际界面回开本版工程。证据：`out/2026.12.8test/release-1.0.7/`。
+- 已发布：[GitHub 内测预发布](https://github.com/XiKaaaSaMa/EzPCBArtTool/releases/tag/v1.0.7)、[CNB 安装包](https://cnb.cool/xikaaa/Ez_PCBart/-/releases/download/v1.0.7/EzPCBArtTool_v1.0.7.exe)。两处附件均可匿名完整下载，67,604,239 字节，SHA-256 `8619e1b28577cf67e8b3cb5c270c71e5f26d7f691ac99807bc217b39af95d348`。个人网站及应用内更新清单仍为 1.0.6。
 
 ---
 
